@@ -390,7 +390,7 @@ async function captureStats(key, cands, row) {
   const safe =
     !composedContains(found.box, c.el) &&
     !composedContains(found.box, row) &&
-    !(pinEl && composedContains(found.box, pinEl)) &&Me code eke, mouse eka hover kalama,  Subcribers and Videos count eka show karana, default settings ain karaala thiyenaw. Eka aye hdala den
+    !(pinEl && composedContains(found.box, pinEl)) &&
     found.box !== document.body &&
     found.box !== document.documentElement;
   if (safe) {

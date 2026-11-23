@@ -385,24 +385,34 @@ async function captureStats(key, cands, row) {
         }
       }
       if (found) {
-        // Flicker nowenna card eka (witharak) hide karanawa. Channel name / row / pin eka athule thiyena ekak kisiwisinma hide karanne na.
-        const pinEl = document.getElementById("cps-channel-stats");
-        const safe =
-          !composedContains(found.box, c.el) &&
-          !composedContains(found.box, row) &&
-          !(pinEl && composedContains(found.box, pinEl)) &&
-          found.box !== document.body &&
-          found.box !== document.documentElement;
-        if (safe) {
-          found.box.style.setProperty("visibility", "hidden", "important");
-          found.box.style.setProperty("pointer-events", "none", "important");
-        }
-        fireHover(c.el, LEAVE_EVENTS);
-        rowStats.set(key, { name: c.text, stats: found.text.replace(/\s+/g, " ") });
-        lastGoodSig = sigOf(c.el);
-        console.log("[CPS] Channel stats:", c.text, "->", found.text, safe ? "(card hidden)" : "(card not hidden)");
-        return;
-      }
+  // Flicker nowenna capture karana welawata witharak card eka hide karanawa
+  const pinEl = document.getElementById("cps-channel-stats");
+  const safe =
+    !composedContains(found.box, c.el) &&
+    !composedContains(found.box, row) &&
+    !(pinEl && composedContains(found.box, pinEl)) &&Me code eke, mouse eka hover kalama,  Subcribers and Videos count eka show karana, default settings ain karaala thiyenaw. Eka aye hdala den
+    found.box !== document.body &&
+    found.box !== document.documentElement;
+  if (safe) {
+    found.box.style.setProperty("visibility", "hidden", "important");
+    found.box.style.setProperty("pointer-events", "none", "important");
+  }
+  fireHover(c.el, LEAVE_EVENTS);
+
+  // Card eka close wela iwara unata passe hide ain karala, normal hover aye wada karanna haduwa
+  if (safe) {
+    const box = found.box;
+    setTimeout(() => {
+      box.style.removeProperty("visibility");
+      box.style.removeProperty("pointer-events");
+    }, 500);
+  }
+
+  rowStats.set(key, { name: c.text, stats: found.text.replace(/\s+/g, " ") });
+  lastGoodSig = sigOf(c.el);
+  console.log("[CPS] Channel stats:", c.text, "->", found.text, safe ? "(card hidden temporarily)" : "(card not hidden)");
+  return;
+}
       fireHover(c.el, LEAVE_EVENTS);
     }
     console.log("[CPS] Subscriber hover card eka hoyaganna bari una. Try karapu elements:", tried);

@@ -22,6 +22,12 @@ const TWEAKS = [
     persistSegments: true,
   },
   {
+    name: "Auto sort: Daily engaged views",
+    // Composition asset -> Sound recordings -> Linked tab eke
+    urlIncludes: "/sound_recordings",
+    autoSortDailyViews: true,
+  },
+  {
     name: "Show channel subs permanently",
     urlIncludes: "/claims/manual",
     showChannelStats: true,
@@ -923,6 +929,85 @@ function persistSegments() {
   refreshStatus();
 }
 
+// ---------- tweak 5: Sound recordings table eka "Daily engaged views" walin auto sort (descending) ----------
+// Wada karana widiya:
+// 1. Page eke (shadow DOM ekath ekka) "Daily engaged views" header eka hoyaganna
+// 2. Eka already sorted (descending) nam kisima karanne na
+// 3. Nathnam header eka click karanawa (page ekakata parak). Detect karanna bari nam (aria-sort naththam) click 1k witharai
+const SORT_LABEL = "daily engaged views";
+const autoSort = { key: "", done: false, attempts: 0, lastClick: 0, startedAt: 0 };
+
+function findSortHeader() {
+  for (const n of walk(document.body)) {
+    if (!(n instanceof Element) || n.children.length) continue;
+    if (cleanText(n).toLowerCase() !== SORT_LABEL || !isVisible(n)) continue;
+    // aria-sort / sorted attribute thiyena ancestor eka hoyanawa
+    let el = n;
+    let holder = null;
+    for (let i = 0; i < 6 && el; i++) {
+      if (el.hasAttribute && (el.hasAttribute("aria-sort") || el.hasAttribute("sorted"))) {
+        holder = el;
+        break;
+      }
+      el = parentOf(el);
+    }
+    return { leaf: n, holder };
+  }
+  return null;
+}
+
+function sortStateOf(h) {
+  if (h.holder && h.holder.hasAttribute("aria-sort")) {
+    const v = (h.holder.getAttribute("aria-sort") || "").toLowerCase();
+    return { known: true, sorted: v === "descending" || v === "ascending", dir: v };
+  }
+  if (h.holder && h.holder.hasAttribute("sorted")) {
+    const dir = (h.holder.getAttribute("sort-direction") || h.holder.getAttribute("sort-order") || "descending").toLowerCase();
+    return { known: true, sorted: h.holder.getAttribute("sorted") !== "false", dir };
+  }
+  // Fallback: sorted column eke header text eka bold (screenshot eke wage)
+  const w = parseInt(getComputedStyle(h.leaf).fontWeight, 10) || 400;
+  return { known: false, sorted: w >= 600, dir: "descending" };
+}
+
+function autoSortDailyViews() {
+  const key = location.pathname;
+  const now = Date.now();
+  if (autoSort.key !== key) {
+    Object.assign(autoSort, { key, done: false, attempts: 0, lastClick: 0, startedAt: now });
+  }
+  if (autoSort.done) return;
+  if (now - autoSort.startedAt > 30000) {
+    autoSort.done = true; // 30s ekak athule header eka hambune na
+    console.log("[CPS] Daily engaged views header eka hoyaganna bari una");
+    return;
+  }
+  const h = findSortHeader();
+  if (!h) return; // table eka load wenakam balan inna
+  if (now - autoSort.lastClick < 1500) return; // click ekakata passe sort wenna welawa denna
+
+  const st = sortStateOf(h);
+  if (st.sorted && st.dir !== "ascending") {
+    autoSort.done = true;
+    console.log("[CPS] Daily engaged views sorted (descending)");
+    return;
+  }
+  const maxClicks = st.known ? 3 : 1; // state eka detect karanna bari nam, toggle wenna epa
+  if (autoSort.attempts >= maxClicks) {
+    autoSort.done = true;
+    return;
+  }
+  autoSort.attempts++;
+  autoSort.lastClick = now;
+  // Click handler eka thiyenne header eke <button class="header-name"> ekata (div eka click kale wada na)
+  const target =
+    h.leaf.closest("button") ||
+    (h.holder && h.holder.querySelector("button.header-name, button")) ||
+    h.leaf;
+  target.click();
+  console.log("[CPS] Daily engaged views click kala (attempt " + autoSort.attempts + ")");
+}
+
 // ---------- main loop ----------
 function applyTweaks() {
   let durationActive = false;
@@ -935,6 +1020,7 @@ function applyTweaks() {
       showChannelStats();
     }
     if (tweak.persistSegments) persistSegments();
+    if (tweak.autoSortDailyViews) autoSortDailyViews();
     if (tweak.durationTiers) {
       durationActive = true;
       updateDuration(tweak.durationTiers);

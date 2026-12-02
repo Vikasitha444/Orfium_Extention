@@ -17,6 +17,11 @@ const TWEAKS = [
     ],
   },
   {
+    name: "Remember timestamps",
+    urlIncludes: "/claims/manual",
+    persistSegments: true,
+  },
+  {
     name: "Show channel subs permanently",
     urlIncludes: "/claims/manual",
     showChannelStats: true,
@@ -472,6 +477,452 @@ function removeChannelStats() {
   if (p) p.remove();
 }
 
+// ---------- tweak 4: timestamps save / restore (tab close / refresh wenakota ain wenne nathi wenna) ----------
+// Wada karana widiya:
+// 1. Page eke "Video ID" eka hoyaganna, e video ekata kiyala timestamps (start/end okkoma segments) chrome.storage.local eke save karanawa
+// 2. Tab eka close karala / refresh karala aye aapu gaman, ee video ekatama save wela thiyena timestamps tika aye fill karanawa
+//    (segments wadi nam "Add additional segment" click karala rows hadanawa)
+// 3. Restore wela iwara wenakam kisima save ekak karanne na (default/empty values walin save eka overwrite wenna epa)
+// 4. "Your claims: N" (N > 0) nam e video eka claim karala iwarai, so save eka ain karanawa
+const SEG_STORE_KEY = "cps_saved_segments";
+const SEG_TTL_MS = 48 * 60 * 60 * 1000; // 48 hours passe save eka auto ain wenawa
+
+const seg = {
+  videoId: null,
+  loading: false,
+  saved: null, // [{s, e}, ...] ho null
+  settled: false, // true wunata passe witharai save karanne
+  touched: false, // user (isTrusted) input ekak gahuwa nam
+  skip: false, // already claimed
+  failed: false,
+  startedAt: 0,
+  lastAdd: 0,
+  matchedAt: 0,
+  applies: 0,
+  lastSig: "",
+  prevRows: null, // aitha tick eke rows (delete detect karanna)
+  deleted: [], // delete wuna segments [{s,e}] (undo karanna)
+  dirtyDel: false,
+  undoPending: null,
+  doneUntil: 0, // "restored" badge eka pennana welawa
+  active: false,
+};
+
+// User ma type karapu input events witharak (script eken dispatch karana ewa isTrusted=false)
+document.addEventListener(
+  "input",
+  (e) => {
+    if (!e.isTrusted) return;
+    const first = e.composedPath ? e.composedPath()[0] : e.target;
+    if (first instanceof HTMLInputElement) seg.touched = true;
+  },
+  true
+);
+
+async function segLoadAll() {
+  try {
+    const r = await chrome.storage.local.get(SEG_STORE_KEY);
+    return r[SEG_STORE_KEY] || {};
+  } catch (err) {
+    return {}; // extension reload wela context invalid unoth
+  }
+}
+
+async function segWrite(videoId, rows, del) {
+  try {
+    const all = await segLoadAll();
+    const now = Date.now();
+    for (const k of Object.keys(all)) if (now - (all[k].t || 0) > SEG_TTL_MS) delete all[k];
+    const dels = del || [];
+    if ((rows && rows.length) || dels.length) all[videoId] = { segs: rows || [], del: dels, t: now };
+    else delete all[videoId];
+    await chrome.storage.local.set({ [SEG_STORE_KEY]: all });
+  } catch (err) {
+    /* ignore */
+  }
+}
+
+// Page eken Video ID + "Your claims: N" hoyaganna (1s ekakata parak witharai walk karanne)
+// "Video ID" label eka ekak, id eka child element ekak wela thiyenna puluwan nisa element eke OWN text eka balanawa
+function ownText(el) {
+  let t = "";
+  for (const c of el.childNodes) if (c.nodeType === 3) t += c.nodeValue;
+  return t.replace(/\s+/g, " ").trim();
+}
+
+let pageInfoCache = { t: 0, videoId: null, yourClaims: null };
+function scanPageInfo() {
+  const now = Date.now();
+  if (now - pageInfoCache.t < 1000) return pageInfoCache;
+  let videoId = null;
+  let imgId = null;
+  let yourClaims = null;
+  for (const n of walk(document.body)) {
+    if (!(n instanceof Element)) continue;
+    if (!imgId && n.tagName === "IMG") {
+      const m = (n.src || "").match(/\/vi(?:_webp)?\/([A-Za-z0-9_-]{11})\//);
+      if (m) imgId = m[1];
+    }
+    const own = ownText(n);
+    if (!own || own.length > 40) continue;
+    if (!videoId && /video id/i.test(own)) {
+      for (const holder of [cleanText(n), parentOf(n) ? cleanText(parentOf(n)) : ""]) {
+        const m = holder.match(/video id\s*:?\s*([A-Za-z0-9_-]{11})\b/i);
+        if (m) {
+          videoId = m[1];
+          break;
+        }
+      }
+    }
+    if (yourClaims === null && /^your claims/i.test(own)) {
+      for (const holder of [cleanText(n), parentOf(n) ? cleanText(parentOf(n)) : ""]) {
+        const m = holder.match(/your claims:?\s*(\d+)/i);
+        if (m) {
+          yourClaims = parseInt(m[1], 10);
+          break;
+        }
+      }
+    }
+  }
+  if (!videoId) {
+    const u = location.href.match(/(?:video_id=|\/video\/)([A-Za-z0-9_-]{11})/);
+    videoId = (u && u[1]) || imgId || null;
+  }
+  if (!videoId && !scanPageInfo.warned) {
+    scanPageInfo.warned = true;
+    console.log("[CPS] Video ID eka hoyaganna bari una (timestamps save/restore wada na)");
+  }
+  pageInfoCache = { t: now, videoId, yourClaims };
+  return pageInfoCache;
+}
+
+function findAddSegmentButton() {
+  for (const node of walk(document.body)) {
+    if (!(node instanceof Element)) continue;
+    const tag = node.tagName.toLowerCase();
+    if (tag !== "ytcp-button" && tag !== "button") continue;
+    const label = (node.innerText || node.textContent || "").trim().toLowerCase();
+    if (label === "add additional segment") return node;
+  }
+  return null;
+}
+
+function setFieldValue(input, value) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+  input.focus();
+  setter.call(input, value);
+  input.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+  input.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+  input.blur();
+}
+
+// saved value eka "" nam / parse wenne nathnam restore karanna ona na kiyala hithanawa (match wela kiyala)
+function sameTime(current, saved) {
+  if (!saved || !saved.trim()) return true;
+  const b = parseTime(saved);
+  if (b === null) return true;
+  return parseTime(current) === b;
+}
+
+function collectRows(starts, ends) {
+  const pairs = Math.min(starts.length, ends.length);
+  const rows = [];
+  for (let i = 0; i < pairs; i++) rows.push({ s: starts[i].value || "", e: ends[i].value || "" });
+  return rows;
+}
+
+function restoreStep(starts, ends, now) {
+  if (!seg.startedAt) seg.startedAt = now;
+  if (now - seg.startedAt > 20000) {
+    if (!seg.failed) {
+      seg.failed = true;
+      console.log("[CPS] Timestamps restore karanna bari una (20s). Save eka thiyenawa, user type karanakam overwrite karanne na.");
+    }
+    return;
+  }
+  const pairs = Math.min(starts.length, ends.length);
+  const need = seg.saved.length;
+
+  // Thiyena rows palaweni fill karanawa (Add button eka enable wenna kalin)
+  let allMatch = true;
+  for (let i = 0; i < Math.min(pairs, need); i++) {
+    const sv = seg.saved[i];
+    if (!sameTime(starts[i].value, sv.s) || !sameTime(ends[i].value, sv.e)) {
+      allMatch = false;
+      if (seg.applies < 40) {
+        seg.applies++;
+        if (sv.s && !sameTime(starts[i].value, sv.s)) setFieldValue(starts[i], sv.s);
+        if (sv.e && !sameTime(ends[i].value, sv.e)) setFieldValue(ends[i], sv.e);
+      }
+    }
+  }
+
+  // Segments adu nam aluth row ekak add karanawa
+  if (pairs < need) {
+    seg.matchedAt = 0;
+    if (now - seg.lastAdd > 800) {
+      const btn = findAddSegmentButton();
+      if (btn) {
+        btn.click();
+        seg.lastAdd = now;
+      }
+    }
+    return;
+  }
+
+  if (!allMatch) {
+    seg.matchedAt = 0;
+    return;
+  }
+  // Okkoma match wela, 2.5s thiyala page eka eka reset karanne nathnam restore iwarai
+  if (!seg.matchedAt) seg.matchedAt = now;
+  if (now - seg.matchedAt > 2500) {
+    seg.settled = true;
+    seg.lastSig = JSON.stringify(collectRows(starts, ends));
+    seg.prevRows = collectRows(starts, ends);
+    seg.doneUntil = Date.now() + 2500;
+    console.log("[CPS] Timestamps restore una:", seg.saved);
+  }
+}
+
+function resetSeg(videoId) {
+  seg.videoId = videoId;
+  seg.loading = true;
+  seg.saved = null;
+  seg.settled = false;
+  seg.touched = false;
+  seg.skip = false;
+  seg.failed = false;
+  seg.startedAt = 0;
+  seg.lastAdd = 0;
+  seg.matchedAt = 0;
+  seg.applies = 0;
+  seg.lastSig = "";
+  seg.prevRows = null;
+  seg.deleted = [];
+  seg.dirtyDel = false;
+  seg.undoPending = null;
+  seg.doneUntil = 0;
+  segLoadAll().then((all) => {
+    if (seg.videoId !== videoId) return; // ehemam wena video ekakata gihin
+    const rec = all[videoId];
+    seg.saved = rec && Array.isArray(rec.segs) && rec.segs.length ? rec.segs : null;
+    seg.deleted = rec && Array.isArray(rec.del) ? rec.del : [];
+    seg.loading = false;
+    console.log("[CPS] Video:", videoId, "| save wela thiyena timestamps:", seg.saved);
+  });
+}
+
+// ---------- Undo delete ----------
+function diffRemoved(prev, cur) {
+  const counts = {};
+  for (const r of cur) counts[r.s + "|" + r.e] = (counts[r.s + "|" + r.e] || 0) + 1;
+  const removed = [];
+  for (const r of prev) {
+    const k = r.s + "|" + r.e;
+    if (counts[k] > 0) counts[k]--;
+    else removed.push(r);
+  }
+  return removed;
+}
+
+function undoDelete() {
+  if (!seg.deleted.length || seg.undoPending) return;
+  const item = seg.deleted.pop();
+  seg.undoPending = { item, startCount: null, target: undefined, startedAt: Date.now(), lastAdd: 0 };
+  updateUndoButton();
+}
+
+function handleUndo(starts, ends) {
+  const u = seg.undoPending;
+  const now = Date.now();
+  const pairs = Math.min(starts.length, ends.length);
+  if (now - u.startedAt > 10000) {
+    seg.deleted.push(u.item); // bari una, aye list ekata danawa
+    seg.undoPending = null;
+    seg.dirtyDel = true;
+    console.log("[CPS] Undo karanna bari una");
+    updateUndoButton();
+    return;
+  }
+  if (u.startCount === null && u.target === undefined) {
+    // End eka empty row ekak thiyenawa nam eka use karanawa, nathnam aluth row ekak add karanawa
+    for (let i = 0; i < pairs; i++) {
+      if (!ends[i].value.trim()) {
+        u.target = i;
+        break;
+      }
+    }
+    if (u.target === undefined) u.startCount = pairs;
+  }
+  if (u.target === undefined && pairs > u.startCount) u.target = pairs - 1;
+  if (u.target === undefined) {
+    if (now - u.lastAdd > 800) {
+      const btn = findAddSegmentButton();
+      if (btn) {
+        btn.click();
+        u.lastAdd = now;
+      }
+    }
+    return;
+  }
+  const i = u.target;
+  if (!starts[i] || !ends[i]) return;
+  if (!sameTime(starts[i].value, u.item.s)) setFieldValue(starts[i], u.item.s);
+  if (!sameTime(ends[i].value, u.item.e)) setFieldValue(ends[i], u.item.e);
+  if (sameTime(starts[i].value, u.item.s) && sameTime(ends[i].value, u.item.e)) {
+    console.log("[CPS] Undo una:", u.item);
+    seg.undoPending = null;
+    seg.prevRows = null;
+    seg.lastSig = "";
+    seg.dirtyDel = true;
+    updateUndoButton();
+  }
+}
+
+function updateUndoButton() {
+  let b = document.getElementById("cps-undo-btn");
+  const n = seg.deleted.length;
+  if (!n) {
+    if (b) b.style.display = "none";
+    return;
+  }
+  if (!b) {
+    b = document.createElement("button");
+    b.id = "cps-undo-btn";
+    b.style.cssText =
+      "position:fixed;left:16px;bottom:16px;z-index:2147483647;padding:8px 14px;border:1px solid #3ea6ff;border-radius:18px;background:#212121;color:#3ea6ff;font:500 13px Roboto,Arial,sans-serif;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.5)";
+    b.addEventListener("click", undoDelete);
+    document.body.appendChild(b);
+  }
+  const last = seg.deleted[seg.deleted.length - 1];
+  b.textContent = "\u21B6 Undo delete (" + n + ") \u2022 " + last.s + " \u2013 " + last.e + "  [Alt+Z]";
+  b.style.display = "block";
+}
+
+document.addEventListener(
+  "keydown",
+  (e) => {
+    if (e.altKey && !e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "z" && seg.deleted.length) {
+      e.preventDefault();
+      undoDelete();
+    }
+  },
+  true
+);
+
+function persistSegmentsInner() {
+  const info = scanPageInfo();
+  seg.active = !!info.videoId;
+  if (!info.videoId) {
+    const b = document.getElementById("cps-undo-btn");
+    if (b) b.style.display = "none";
+    return;
+  }
+  if (info.videoId !== seg.videoId) resetSeg(info.videoId);
+  if (seg.loading || seg.skip) return;
+
+  // Already claimed nam save eka ain karanawa
+  if (info.yourClaims > 0) {
+    seg.skip = true;
+    if (seg.saved || seg.deleted.length) segWrite(seg.videoId, null, []);
+    seg.saved = null;
+    seg.deleted = [];
+    updateUndoButton();
+    return;
+  }
+
+  const { starts, ends } = findTimeInputs();
+  if (!Math.min(starts.length, ends.length)) return;
+
+  if (!seg.settled) {
+    if (!seg.saved || seg.touched) seg.settled = true;
+    else {
+      restoreStep(starts, ends, Date.now());
+      return;
+    }
+  }
+
+  updateUndoButton();
+  if (seg.undoPending) {
+    handleUndo(starts, ends);
+    return;
+  }
+
+  const rows = collectRows(starts, ends);
+
+  // Row ekak delete wuna da kiyala balanawa
+  if (seg.prevRows && rows.length < seg.prevRows.length) {
+    const removed = diffRemoved(seg.prevRows, rows).filter((r) => r.e.trim() !== "");
+    if (removed.length) {
+      seg.deleted.push(...removed);
+      if (seg.deleted.length > 10) seg.deleted.splice(0, seg.deleted.length - 10);
+      seg.dirtyDel = true;
+      console.log("[CPS] Delete una:", removed);
+      updateUndoButton();
+    }
+  }
+  seg.prevRows = rows;
+
+  const sig = JSON.stringify(rows);
+  if (sig === seg.lastSig && !seg.dirtyDel) return;
+  seg.lastSig = sig;
+  seg.dirtyDel = false;
+  const meaningful = rows.some((r) => r.e.trim() !== "");
+  console.log("[CPS] Timestamps save kala:", seg.videoId, meaningful ? rows : "(empty)");
+  segWrite(seg.videoId, meaningful ? rows : null, seg.deleted);
+}
+
+// ---------- Restore status badge (loading indicator) ----------
+function showStatus(kind, text) {
+  let b = document.getElementById("cps-status-badge");
+  if (!kind) {
+    if (b) b.style.display = "none";
+    return;
+  }
+  if (!document.getElementById("cps-status-style")) {
+    const st = document.createElement("style");
+    st.id = "cps-status-style";
+    st.textContent =
+      "@keyframes cps-spin{to{transform:rotate(360deg)}}" +
+      "#cps-status-badge .cps-spin{display:inline-block;width:12px;height:12px;margin-right:8px;border:2px solid #3ea6ff;border-top-color:transparent;border-radius:50%;animation:cps-spin .8s linear infinite;vertical-align:-2px}";
+    document.head.appendChild(st);
+  }
+  if (!b) {
+    b = document.createElement("div");
+    b.id = "cps-status-badge";
+    b.style.cssText =
+      "position:fixed;top:72px;left:50%;transform:translateX(-50%);z-index:2147483647;padding:8px 16px;border-radius:18px;background:#212121;font:500 13px Roboto,Arial,sans-serif;box-shadow:0 2px 8px rgba(0,0,0,.5);pointer-events:none";
+    document.body.appendChild(b);
+  }
+  const colors = { restoring: "#3ea6ff", done: "#4caf50", failed: "#ffb300" };
+  const html = (kind === "restoring" ? '<span class="cps-spin"></span>' : "") + text;
+  b.style.color = colors[kind];
+  b.style.border = "1px solid " + colors[kind];
+  if (b.dataset.html !== html) {
+    b.innerHTML = html;
+    b.dataset.html = html;
+  }
+  b.style.display = "block";
+}
+
+function refreshStatus() {
+  if (!seg.active || seg.skip) return showStatus(null);
+  if (seg.saved && !seg.settled && !seg.failed && !seg.loading) {
+    return showStatus("restoring", "Restoring timestamps (" + seg.saved.length + ")...");
+  }
+  if (seg.failed && !seg.settled) {
+    return showStatus("failed", "\u26A0 Timestamps restore karanna bari una");
+  }
+  if (Date.now() < seg.doneUntil) return showStatus("done", "\u2713 Timestamps restored");
+  showStatus(null);
+}
+
+function persistSegments() {
+  persistSegmentsInner();
+  refreshStatus();
+}
+
 // ---------- main loop ----------
 function applyTweaks() {
   let durationActive = false;
@@ -483,6 +934,7 @@ function applyTweaks() {
       statsActive = true;
       showChannelStats();
     }
+    if (tweak.persistSegments) persistSegments();
     if (tweak.durationTiers) {
       durationActive = true;
       updateDuration(tweak.durationTiers);

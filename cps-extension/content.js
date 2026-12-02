@@ -504,6 +504,9 @@ const seg = {
   deleted: [], // delete wuna segments [{s,e}] (undo karanna)
   dirtyDel: false,
   undoPending: null,
+  delFirst: null, // palaweni segment eka delete karana operation eka
+  doneUntil: 0, // "restored" badge eka pennana welawa
+  active: false,
 };
 
 // User ma type karapu input events witharak (script eken dispatch karana ewa isTrusted=false)
@@ -678,6 +681,7 @@ function restoreStep(starts, ends, now) {
     seg.settled = true;
     seg.lastSig = JSON.stringify(collectRows(starts, ends));
     seg.prevRows = collectRows(starts, ends);
+    seg.doneUntil = Date.now() + 2500;
     console.log("[CPS] Timestamps restore una:", seg.saved);
   }
 }
@@ -699,6 +703,8 @@ function resetSeg(videoId) {
   seg.deleted = [];
   seg.dirtyDel = false;
   seg.undoPending = null;
+  seg.delFirst = null;
+  seg.doneUntil = 0;
   segLoadAll().then((all) => {
     if (seg.videoId !== videoId) return; // ehemam wena video ekakata gihin
     const rec = all[videoId];
@@ -807,11 +813,172 @@ document.addEventListener(
   true
 );
 
-function persistSegments() {
-  const info = scanPageInfo();
-  if (!info.videoId) {
-    const b = document.getElementById("cps-undo-btn");
+// ---------- Row buttons + palaweni segment eka delete karanna ----------
+function deepContains(container, node) {
+  let n = node;
+  for (let i = 0; i < 40 && n; i++) {
+    if (n === container) return true;
+    n = parentOf(n);
+  }
+  return false;
+}
+
+// Row eka (i) ekata adala icon buttons (play / trash), left->right, top->bottom order
+function findRowButtons(starts, ends, i) {
+  const endEl = ends[i];
+  const startEl = starts[i];
+  if (!endEl || !startEl) return [];
+  const others = [];
+  for (let k = 0; k < Math.min(starts.length, ends.length); k++) {
+    if (k !== i) others.push(starts[k], ends[k]);
+  }
+  // Wena rows wala inputs ethulath nowena uparima ancestor eka
+  let container = parentOf(endEl);
+  let cur = container;
+  for (let lvl = 0; lvl < 10 && cur; lvl++) {
+    if (others.some((o) => deepContains(cur, o))) break;
+    if (deepContains(cur, startEl)) container = cur;
+    cur = parentOf(cur);
+  }
+  if (!container) return [];
+  const r = endEl.getBoundingClientRect();
+  const out = [];
+  for (const n of walk(container)) {
+    if (!(n instanceof Element)) continue;
+    const tag = n.tagName.toLowerCase();
+    if (!(tag === "ytcp-icon-button" || tag === "tp-yt-paper-icon-button" || n.getAttribute("role") === "button")) continue;
+    const b = n.getBoundingClientRect();
+    if (!b.width || !b.height) continue;
+    const cy = b.top + b.height / 2;
+    if (b.left < r.right - 2) continue; // input eka wam paththe nam nowei
+    if (cy < r.top - 12 || cy > r.bottom + 12) continue;
+    out.push({ el: n, rect: b });
+  }
+  out.sort((a, b) => a.rect.left - b.rect.left || a.rect.top - b.rect.top);
+  return out;
+}
+
+function findRowTrash(starts, ends, i) {
+  const btns = findRowButtons(starts, ends, i);
+  const byLabel = btns.find((x) => /delete|remove|trash/i.test(x.el.getAttribute("aria-label") || ""));
+  if (byLabel) return byLabel.el;
+  return btns.length ? btns[btns.length - 1].el : null;
+}
+
+function deleteFirstSegment() {
+  if (seg.delFirst || seg.undoPending || !seg.settled) return;
+  const { starts, ends } = findTimeInputs();
+  const rows = collectRows(starts, ends);
+  if (!rows.length) return;
+  if (rows[0].e.trim() !== "") {
+    seg.deleted.push(rows[0]);
+    if (seg.deleted.length > 10) seg.deleted.splice(0, seg.deleted.length - 10);
+  }
+  seg.delFirst = { rows, n: rows.length, phase: rows.length === 1 ? "clear" : "shift", startedAt: Date.now(), lastTrash: 0, applies: 0 };
+  seg.dirtyDel = true;
+  updateUndoButton();
+  console.log("[CPS] Palaweni segment eka delete karanawa:", rows[0]);
+}
+
+function eqTime(cur, tgt) {
+  return parseTime(cur) === parseTime(tgt) && (!!(cur || "").trim() === !!(tgt || "").trim());
+}
+
+function handleDelFirst(starts, ends) {
+  const d = seg.delFirst;
+  const now = Date.now();
+  const pairs = Math.min(starts.length, ends.length);
+  const finish = () => {
+    seg.delFirst = null;
+    seg.prevRows = null;
+    seg.lastSig = "";
+    seg.dirtyDel = true;
+  };
+  if (now - d.startedAt > 12000) {
+    console.log("[CPS] Palaweni segment eka delete karanna bari una (timeout)");
+    finish();
+    return;
+  }
+  if (d.phase === "clear") {
+    setFieldValue(starts[0], "00:00");
+    setFieldValue(ends[0], "");
+    if (!ends[0].value.trim() || now - d.startedAt > 1500) finish();
+    return;
+  }
+  if (d.phase === "shift") {
+    // Row i = (i+1) wana row eke values; passe anthima row eka trash karanawa
+    let ok = true;
+    for (let i = 0; i < Math.min(pairs, d.n - 1); i++) {
+      const t = d.rows[i + 1];
+      if (!eqTime(starts[i].value, t.s) || !eqTime(ends[i].value, t.e)) {
+        ok = false;
+        if (d.applies < 60) {
+          d.applies++;
+          if (!eqTime(starts[i].value, t.s)) setFieldValue(starts[i], t.s);
+          if (!eqTime(ends[i].value, t.e)) setFieldValue(ends[i], t.e);
+        }
+      }
+    }
+    if (ok) d.phase = "trash";
+    return;
+  }
+  if (d.phase === "trash") {
+    if (pairs < d.n) {
+      console.log("[CPS] Palaweni segment eka delete una");
+      finish();
+      return;
+    }
+    if (now - d.lastTrash > 1000) {
+      const t = findRowTrash(starts, ends, pairs - 1);
+      if (t) {
+        t.click();
+        d.lastTrash = now;
+      }
+    }
+  }
+}
+
+function updateFirstDeleteButton(starts, ends) {
+  let b = document.getElementById("cps-del-first-btn");
+  const pairs = Math.min(starts.length, ends.length);
+  if (!pairs || seg.delFirst || seg.undoPending) {
     if (b) b.style.display = "none";
+    return;
+  }
+  if (!b) {
+    b = document.createElement("button");
+    b.id = "cps-del-first-btn";
+    b.title = "Palaweni segment eka delete karanna (Undo karanna puluwan)";
+    b.textContent = "\uD83D\uDDD1";
+    b.style.cssText =
+      "position:fixed;z-index:2147483646;width:28px;height:28px;padding:0;border:none;border-radius:14px;background:transparent;color:#aaa;font-size:16px;cursor:pointer";
+    b.addEventListener("mouseenter", () => (b.style.background = "#3a3a3a"));
+    b.addEventListener("mouseleave", () => (b.style.background = "transparent"));
+    b.addEventListener("click", deleteFirstSegment);
+    document.body.appendChild(b);
+  }
+  const r0 = ends[0].getBoundingClientRect();
+  if (!r0.width) {
+    b.style.display = "none";
+    return;
+  }
+  // Play button eka langin (eyata dakunen) thiyanna
+  const btns = findRowButtons(starts, ends, 0);
+  let left = r0.right + 44;
+  if (btns.length) left = btns[btns.length - 1].rect.right + 4;
+  b.style.left = left + "px";
+  b.style.top = r0.top + r0.height / 2 - 14 + "px";
+  b.style.display = "block";
+}
+
+function persistSegmentsInner() {
+  const info = scanPageInfo();
+  seg.active = !!info.videoId;
+  if (!info.videoId) {
+    for (const id of ["cps-undo-btn", "cps-del-first-btn"]) {
+      const b = document.getElementById(id);
+      if (b) b.style.display = "none";
+    }
     return;
   }
   if (info.videoId !== seg.videoId) resetSeg(info.videoId);
@@ -839,6 +1006,11 @@ function persistSegments() {
   }
 
   updateUndoButton();
+  updateFirstDeleteButton(starts, ends);
+  if (seg.delFirst) {
+    handleDelFirst(starts, ends);
+    return;
+  }
   if (seg.undoPending) {
     handleUndo(starts, ends);
     return;
@@ -866,6 +1038,56 @@ function persistSegments() {
   const meaningful = rows.some((r) => r.e.trim() !== "");
   console.log("[CPS] Timestamps save kala:", seg.videoId, meaningful ? rows : "(empty)");
   segWrite(seg.videoId, meaningful ? rows : null, seg.deleted);
+}
+
+// ---------- Restore status badge (loading indicator) ----------
+function showStatus(kind, text) {
+  let b = document.getElementById("cps-status-badge");
+  if (!kind) {
+    if (b) b.style.display = "none";
+    return;
+  }
+  if (!document.getElementById("cps-status-style")) {
+    const st = document.createElement("style");
+    st.id = "cps-status-style";
+    st.textContent =
+      "@keyframes cps-spin{to{transform:rotate(360deg)}}" +
+      "#cps-status-badge .cps-spin{display:inline-block;width:12px;height:12px;margin-right:8px;border:2px solid #3ea6ff;border-top-color:transparent;border-radius:50%;animation:cps-spin .8s linear infinite;vertical-align:-2px}";
+    document.head.appendChild(st);
+  }
+  if (!b) {
+    b = document.createElement("div");
+    b.id = "cps-status-badge";
+    b.style.cssText =
+      "position:fixed;top:72px;left:50%;transform:translateX(-50%);z-index:2147483647;padding:8px 16px;border-radius:18px;background:#212121;font:500 13px Roboto,Arial,sans-serif;box-shadow:0 2px 8px rgba(0,0,0,.5);pointer-events:none";
+    document.body.appendChild(b);
+  }
+  const colors = { restoring: "#3ea6ff", done: "#4caf50", failed: "#ffb300" };
+  const html = (kind === "restoring" ? '<span class="cps-spin"></span>' : "") + text;
+  b.style.color = colors[kind];
+  b.style.border = "1px solid " + colors[kind];
+  if (b.dataset.html !== html) {
+    b.innerHTML = html;
+    b.dataset.html = html;
+  }
+  b.style.display = "block";
+}
+
+function refreshStatus() {
+  if (!seg.active || seg.skip) return showStatus(null);
+  if (seg.saved && !seg.settled && !seg.failed && !seg.loading) {
+    return showStatus("restoring", "Restoring timestamps (" + seg.saved.length + ")...");
+  }
+  if (seg.failed && !seg.settled) {
+    return showStatus("failed", "\u26A0 Timestamps restore karanna bari una");
+  }
+  if (Date.now() < seg.doneUntil) return showStatus("done", "\u2713 Timestamps restored");
+  showStatus(null);
+}
+
+function persistSegments() {
+  persistSegmentsInner();
+  refreshStatus();
 }
 
 // ---------- main loop ----------

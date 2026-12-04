@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "CPS Dashboard Tweaks",
-  "version": "1.10.0",
+  "version": "1.12.0",
   "description": "YouTube Studio manual claiming page eka customize karanna.",
   "permissions": ["storage"],
   "content_scripts": [

@@ -22,6 +22,13 @@ const TWEAKS = [
     persistSegments: true,
   },
   {
+    name: "Auto sort: Daily engaged views",
+    // Composition asset -> Sound recordings -> Linked tab eke
+    urlIncludes: "/sound_recordings",
+    autoSortDailyViews: true,
+    topSrBadge: true,
+  },
+  {
     name: "Show channel subs permanently",
     urlIncludes: "/claims/manual",
     showChannelStats: true,
@@ -923,10 +930,136 @@ function persistSegments() {
   refreshStatus();
 }
 
+// ---------- tweak 5: Sound recordings table eka "Daily engaged views" walin auto sort (descending) ----------
+// Wada karana widiya:
+// 1. Page eke (shadow DOM ekath ekka) "Daily engaged views" header eka hoyaganna
+// 2. Eka already sorted (descending) nam kisima karanne na
+// 3. Nathnam header eka click karanawa (page ekakata parak). Detect karanna bari nam (aria-sort naththam) click 1k witharai
+const SORT_LABEL = "daily engaged views";
+const autoSort = { key: "", done: false, attempts: 0, lastClick: 0, startedAt: 0 };
+
+function findSortHeader() {
+  for (const n of walk(document.body)) {
+    if (!(n instanceof Element) || n.children.length) continue;
+    if (cleanText(n).toLowerCase() !== SORT_LABEL || !isVisible(n)) continue;
+    // aria-sort / sorted attribute thiyena ancestor eka hoyanawa
+    let el = n;
+    let holder = null;
+    for (let i = 0; i < 6 && el; i++) {
+      if (el.hasAttribute && (el.hasAttribute("aria-sort") || el.hasAttribute("sorted"))) {
+        holder = el;
+        break;
+      }
+      el = parentOf(el);
+    }
+    return { leaf: n, holder };
+  }
+  return null;
+}
+
+function sortStateOf(h) {
+  if (h.holder && h.holder.hasAttribute("aria-sort")) {
+    const v = (h.holder.getAttribute("aria-sort") || "").toLowerCase();
+    return { known: true, sorted: v === "descending" || v === "ascending", dir: v };
+  }
+  if (h.holder && h.holder.hasAttribute("sorted")) {
+    const dir = (h.holder.getAttribute("sort-direction") || h.holder.getAttribute("sort-order") || "descending").toLowerCase();
+    return { known: true, sorted: h.holder.getAttribute("sorted") !== "false", dir };
+  }
+  // Fallback: sorted column eke header text eka bold (screenshot eke wage)
+  const w = parseInt(getComputedStyle(h.leaf).fontWeight, 10) || 400;
+  return { known: false, sorted: w >= 600, dir: "descending" };
+}
+
+function autoSortDailyViews() {
+  const key = location.pathname;
+  const now = Date.now();
+  if (autoSort.key !== key) {
+    Object.assign(autoSort, { key, done: false, attempts: 0, lastClick: 0, startedAt: now });
+  }
+  if (autoSort.done) return;
+  if (now - autoSort.startedAt > 30000) {
+    autoSort.done = true; // 30s ekak athule header eka hambune na
+    console.log("[CPS] Daily engaged views header eka hoyaganna bari una");
+    return;
+  }
+  const h = findSortHeader();
+  if (!h) return; // table eka load wenakam balan inna
+  if (now - autoSort.lastClick < 1500) return; // click ekakata passe sort wenna welawa denna
+
+  const st = sortStateOf(h);
+  if (st.sorted && st.dir !== "ascending") {
+    autoSort.done = true;
+    console.log("[CPS] Daily engaged views sorted (descending)");
+    return;
+  }
+  const maxClicks = st.known ? 3 : 1; // state eka detect karanna bari nam, toggle wenna epa
+  if (autoSort.attempts >= maxClicks) {
+    autoSort.done = true;
+    return;
+  }
+  autoSort.attempts++;
+  autoSort.lastClick = now;
+  // Click handler eka thiyenne header eke <button class="header-name"> ekata (div eka click kale wada na)
+  const target =
+    h.leaf.closest("button") ||
+    (h.holder && h.holder.querySelector("button.header-name, button")) ||
+    h.leaf;
+  target.click();
+  console.log("[CPS] Daily engaged views click kala (attempt " + autoSort.attempts + ")");
+}
+
+// ---------- tweak 6: "Top SR" badge (Daily engaged views descending nam, palaveni row eke title ekata yatin) ----------
+function removeTopSr() {
+  document.querySelectorAll("#cps-top-sr").forEach((b) => b.remove());
+}
+
+function markTopSR() {
+  // Click karala sort wenakam inna (palaveni row eka wena wenna puluwan)
+  if (Date.now() - autoSort.lastClick < 1500) return;
+  const h = findSortHeader();
+  if (!h) return removeTopSr();
+  const st = sortStateOf(h);
+  if (!st.sorted || st.dir === "ascending") return removeTopSr(); // descending nam witharai "Top"
+
+  // Table eke udama (visible) row eka
+  let top = null;
+  let topY = Infinity;
+  for (const n of walk(document.body)) {
+    if (!(n instanceof Element) || n.tagName !== "YTCMS-ASSET-ROW") continue;
+    const r = n.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0 && r.top < topY) {
+      top = n;
+      topY = r.top;
+    }
+  }
+  if (!top) return removeTopSr();
+
+  let title = null;
+  for (const n of walk(top)) {
+    if (n instanceof Element && n.classList && n.classList.contains("asset-title-link")) {
+      title = n;
+      break;
+    }
+  }
+  if (!title) return removeTopSr();
+
+  let badge = document.getElementById("cps-top-sr");
+  if (!badge) {
+    badge = document.createElement("span");
+    badge.id = "cps-top-sr";
+    badge.textContent = "Top SR";
+    badge.style.cssText =
+      "display:inline-block;flex:none;margin-left:8px;padding:1px 8px;border-radius:10px;background:#f9ab00;color:#202124;font:700 11px Roboto,Arial,sans-serif;white-space:nowrap;vertical-align:middle;";
+  }
+  if (title.nextElementSibling !== badge) title.insertAdjacentElement("afterend", badge);
+}
+
 // ---------- main loop ----------
 function applyTweaks() {
   let durationActive = false;
   let statsActive = false;
+  let topSrActive = false;
   for (const tweak of TWEAKS) {
     if (tweak.urlIncludes && !location.href.includes(tweak.urlIncludes)) continue;
     if (tweak.hideButtonsWithText) hideButtonsByText(tweak.hideButtonsWithText);
@@ -935,6 +1068,11 @@ function applyTweaks() {
       showChannelStats();
     }
     if (tweak.persistSegments) persistSegments();
+    if (tweak.autoSortDailyViews) autoSortDailyViews();
+    if (tweak.topSrBadge) {
+      topSrActive = true;
+      markTopSR();
+    }
     if (tweak.durationTiers) {
       durationActive = true;
       updateDuration(tweak.durationTiers);
@@ -942,6 +1080,7 @@ function applyTweaks() {
   }
   if (!durationActive) removeBanner();
   if (!statsActive) removeChannelStats();
+  if (!topSrActive) removeTopSr();
 }
 
 let timer = null;

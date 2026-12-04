@@ -26,6 +26,7 @@ const TWEAKS = [
     // Composition asset -> Sound recordings -> Linked tab eke
     urlIncludes: "/sound_recordings",
     autoSortDailyViews: true,
+    topSrBadge: true,
   },
   {
     name: "Show channel subs permanently",
@@ -1008,10 +1009,57 @@ function autoSortDailyViews() {
   console.log("[CPS] Daily engaged views click kala (attempt " + autoSort.attempts + ")");
 }
 
+// ---------- tweak 6: "Top SR" badge (Daily engaged views descending nam, palaveni row eke title ekata yatin) ----------
+function removeTopSr() {
+  document.querySelectorAll("#cps-top-sr").forEach((b) => b.remove());
+}
+
+function markTopSR() {
+  // Click karala sort wenakam inna (palaveni row eka wena wenna puluwan)
+  if (Date.now() - autoSort.lastClick < 1500) return;
+  const h = findSortHeader();
+  if (!h) return removeTopSr();
+  const st = sortStateOf(h);
+  if (!st.sorted || st.dir === "ascending") return removeTopSr(); // descending nam witharai "Top"
+
+  // Table eke udama (visible) row eka
+  let top = null;
+  let topY = Infinity;
+  for (const n of walk(document.body)) {
+    if (!(n instanceof Element) || n.tagName !== "YTCMS-ASSET-ROW") continue;
+    const r = n.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0 && r.top < topY) {
+      top = n;
+      topY = r.top;
+    }
+  }
+  if (!top) return removeTopSr();
+
+  let title = null;
+  for (const n of walk(top)) {
+    if (n instanceof Element && n.classList && n.classList.contains("asset-title-link")) {
+      title = n;
+      break;
+    }
+  }
+  if (!title) return removeTopSr();
+
+  let badge = document.getElementById("cps-top-sr");
+  if (!badge) {
+    badge = document.createElement("span");
+    badge.id = "cps-top-sr";
+    badge.textContent = "Top SR";
+    badge.style.cssText =
+      "display:inline-block;flex:none;margin-left:8px;padding:1px 8px;border-radius:10px;background:#f9ab00;color:#202124;font:700 11px Roboto,Arial,sans-serif;white-space:nowrap;vertical-align:middle;";
+  }
+  if (title.nextElementSibling !== badge) title.insertAdjacentElement("afterend", badge);
+}
+
 // ---------- main loop ----------
 function applyTweaks() {
   let durationActive = false;
   let statsActive = false;
+  let topSrActive = false;
   for (const tweak of TWEAKS) {
     if (tweak.urlIncludes && !location.href.includes(tweak.urlIncludes)) continue;
     if (tweak.hideButtonsWithText) hideButtonsByText(tweak.hideButtonsWithText);
@@ -1021,6 +1069,10 @@ function applyTweaks() {
     }
     if (tweak.persistSegments) persistSegments();
     if (tweak.autoSortDailyViews) autoSortDailyViews();
+    if (tweak.topSrBadge) {
+      topSrActive = true;
+      markTopSR();
+    }
     if (tweak.durationTiers) {
       durationActive = true;
       updateDuration(tweak.durationTiers);
@@ -1028,6 +1080,7 @@ function applyTweaks() {
   }
   if (!durationActive) removeBanner();
   if (!statsActive) removeChannelStats();
+  if (!topSrActive) removeTopSr();
 }
 
 let timer = null;

@@ -11,9 +11,10 @@ const TWEAKS = [
     name: "Sub-3s warning",
     urlIncludes: "/claims/manual",
     // Udin patan: palaveni match wena tier eka pennanawa (max = seconds, inclusive)
+    // escalate: true -> me tier eka match wenakota "Mark as reviewed" hide wela, Claim + "Submit for escalate" pennanawa
     durationTiers: [
       { max: 3, text: "⚠️ DO NOT CLAIM SUB 3 ⚠️", bg: "#d93025", color: "#fff" },
-      { max: 7, text: "⏱️ SHORT USE", bg: "#f9ab00", color: "#202124" },
+      { max: 7, text: "⏱️ SHORT USE", bg: "#f9ab00", color: "#202124", escalate: true },
     ],
   },
   {
@@ -167,6 +168,75 @@ function removeBanner() {
   if (b) b.remove();
 }
 
+// ---------- Short Use: Claim button hide -> "Submit for escalate" button ----------
+const ESCALATE_BTN_ID = "cps-submit-escalate";
+let escalateBtn = null;
+let escalateOn = false;
+let durationEscalate = false; // Short use (4s-7s)
+let bigChannelEscalate = false; // 3M+ subscribers channel
+
+function findClaimButton() {
+  for (const n of walk(document.body)) {
+    if (n instanceof Element && n.tagName === "YTCP-BUTTON" && n.id === "create-claim") return n;
+  }
+  return null;
+}
+
+function buildEscalateButton() {
+  const b = document.createElement("button");
+  b.id = ESCALATE_BTN_ID;
+  b.type = "button";
+  b.textContent = "Submit for escalate";
+  b.setAttribute("aria-label", "Submit for escalate");
+  b.style.cssText =
+    "background:#3ea6ff;color:#0f0f0f;border:none;border-radius:18px;padding:0 16px;height:36px;" +
+    "font:500 14px Roboto,Arial,sans-serif;cursor:pointer;margin-left:8px;white-space:nowrap;";
+  // click karama kisima de wenne na
+  return b;
+}
+
+function findMarkReviewedButton() {
+  for (const n of walk(document.body)) {
+    if (n instanceof Element && n.tagName === "YTCP-BUTTON" && n.id === "mark-video-reviewed") return n;
+  }
+  return null;
+}
+
+// Short use HO 3M+ channel nam: "Mark as reviewed" hide, Claim pennanawa, + "Submit for escalate" button eka
+function syncEscalate() {
+  const on = durationEscalate || bigChannelEscalate;
+  const claim = findClaimButton();
+  const mark = findMarkReviewedButton();
+  if (!on) {
+    if (escalateOn || escalateBtn) {
+      if (claim) claim.style.removeProperty("display");
+      if (mark) mark.style.removeProperty("display");
+      if (escalateBtn) {
+        escalateBtn.remove();
+        escalateBtn = null;
+      }
+    }
+    escalateOn = false;
+    return;
+  }
+  escalateOn = true;
+  if (mark) mark.style.setProperty("display", "none", "important");
+  if (!claim) return;
+  claim.style.removeProperty("display");
+  if (!escalateBtn) escalateBtn = buildEscalateButton();
+  if (claim.nextElementSibling !== escalateBtn) claim.insertAdjacentElement("afterend", escalateBtn);
+}
+
+function setShortUseMode(on) {
+  durationEscalate = !!on;
+  syncEscalate();
+}
+
+function setBigChannelMode(on) {
+  bigChannelEscalate = !!on;
+  syncEscalate();
+}
+
 function updateDuration(tiers) {
   const { starts, ends } = findTimeInputs();
   const pairs = Math.min(starts.length, ends.length);
@@ -180,7 +250,10 @@ function updateDuration(tiers) {
     total += e - s;
     counted++;
   }
-  if (!counted) return removeBanner();
+  if (!counted) {
+    setShortUseMode(false);
+    return removeBanner();
+  }
 
   const banner = getBanner();
   const tier = tiers.find((t) => total <= t.max);
@@ -195,6 +268,8 @@ function updateDuration(tiers) {
     banner.style.background = "#e6f4ea";
     banner.style.color = "#137333";
   }
+
+  setShortUseMode(!!(tier && tier.escalate));
 }
 
 
@@ -397,34 +472,34 @@ async function captureStats(key, cands, row) {
         }
       }
       if (found) {
-  // Flicker nowenna capture karana welawata witharak card eka hide karanawa
-  const pinEl = document.getElementById("cps-channel-stats");
-  const safe =
-    !composedContains(found.box, c.el) &&
-    !composedContains(found.box, row) &&
-    !(pinEl && composedContains(found.box, pinEl)) &&
-    found.box !== document.body &&
-    found.box !== document.documentElement;
-  if (safe) {
-    found.box.style.setProperty("visibility", "hidden", "important");
-    found.box.style.setProperty("pointer-events", "none", "important");
-  }
-  fireHover(c.el, LEAVE_EVENTS);
+        // Flicker nowenna capture karana welawata witharak card eka hide karanawa
+        const pinEl = document.getElementById("cps-channel-stats");
+        const safe =
+          !composedContains(found.box, c.el) &&
+          !composedContains(found.box, row) &&
+          !(pinEl && composedContains(found.box, pinEl)) &&
+          found.box !== document.body &&
+          found.box !== document.documentElement;
+        if (safe) {
+          found.box.style.setProperty("visibility", "hidden", "important");
+          found.box.style.setProperty("pointer-events", "none", "important");
+        }
+        fireHover(c.el, LEAVE_EVENTS);
 
-  // Card eka close wela iwara unata passe hide ain karala, normal hover aye wada karanna haduwa
-  if (safe) {
-    const box = found.box;
-    setTimeout(() => {
-      box.style.removeProperty("visibility");
-      box.style.removeProperty("pointer-events");
-    }, 500);
-  }
+        // Card eka close wela iwara unata passe hide ain karala, normal hover aye wada karanna haduwa
+        if (safe) {
+          const box = found.box;
+          setTimeout(() => {
+            box.style.removeProperty("visibility");
+            box.style.removeProperty("pointer-events");
+          }, 500);
+        }
 
-  rowStats.set(key, { name: c.text, stats: found.text.replace(/\s+/g, " ") });
-  lastGoodSig = sigOf(c.el);
-  console.log("[CPS] Channel stats:", c.text, "->", found.text, safe ? "(card hidden temporarily)" : "(card not hidden)");
-  return;
-}
+        rowStats.set(key, { name: c.text, stats: found.text.replace(/\s+/g, " ") });
+        lastGoodSig = sigOf(c.el);
+        console.log("[CPS] Channel stats:", c.text, "->", found.text, safe ? "(card hidden temporarily)" : "(card not hidden)");
+        return;
+      }
       fireHover(c.el, LEAVE_EVENTS);
     }
     console.log("[CPS] Subscriber hover card eka hoyaganna bari una. Try karapu elements:", tried);
@@ -440,6 +515,7 @@ function showChannelStats() {
 
   const row = findRowHeader();
   if (!row) {
+    setBigChannelMode(false);
     if (!loggedNoRow) {
       loggedNoRow = true;
       console.log("[CPS] Video row header eka (Published / Total views) hoyaganna bari una");
@@ -447,10 +523,14 @@ function showChannelStats() {
     return;
   }
   const { key, cands } = getRowInfo(row);
-  if (!key || !cands.length) return;
+  if (!key || !cands.length) {
+    setBigChannelMode(false);
+    return;
+  }
 
   const rec = rowStats.get(key);
   if (!rec) {
+    setBigChannelMode(false);
     const a = rowAttempts.get(key) || { n: 0, t: 0 };
     if (!statsBusy && a.n < 4 && now - a.t > 3000) {
       rowAttempts.set(key, { n: a.n + 1, t: now });
@@ -460,7 +540,10 @@ function showChannelStats() {
   }
 
   const target = cands.find((c) => c.text === rec.name);
-  if (!target) return;
+  if (!target) {
+    setBigChannelMode(false);
+    return;
+  }
 
   let pin = document.getElementById("cps-channel-stats");
   if (!pin) {
@@ -469,6 +552,7 @@ function showChannelStats() {
   }
   const subs = parseSubs(rec.stats);
   const big = subs !== null && subs >= BIG_CHANNEL_MIN_SUBS;
+  setBigChannelMode(big); // 3M+ nam Claim hide + Submit for escalate
   const text = big ? `${BIG_CHANNEL_LABEL} :${rec.stats}` : rec.stats;
   if (pin.textContent !== text) pin.textContent = text;
   const mode = big ? "big" : "normal";
@@ -482,6 +566,7 @@ function showChannelStats() {
 function removeChannelStats() {
   const p = document.getElementById("cps-channel-stats");
   if (p) p.remove();
+  setBigChannelMode(false);
 }
 
 // ---------- tweak 4: timestamps save / restore (tab close / refresh wenakota ain wenne nathi wenna) ----------
@@ -1078,7 +1163,10 @@ function applyTweaks() {
       updateDuration(tweak.durationTiers);
     }
   }
-  if (!durationActive) removeBanner();
+  if (!durationActive) {
+    removeBanner();
+    setShortUseMode(false);
+  }
   if (!statsActive) removeChannelStats();
   if (!topSrActive) removeTopSr();
 }
